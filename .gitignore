@@ -1,0 +1,17 @@
+# Environnement virtuel
+.venv/
+# Fichiers compilés (y compris le cache de numba)
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
+# Configuration locale et secrets (ENF-S1) : seuls les fichiers *.exemple.json sont versionnés
+config.json
+secrets.json
+# Journal d'exécution
+journaux/
+*.log
+# Outils
+.pytest_cache/
+.vscode/
+.idea/

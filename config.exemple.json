@@ -1,0 +1,17 @@
+{
+  "url_camera": "http://<adresse_camera>/<chemin_image_fixe>.jpg",
+  "camera_authentification": "aucune",
+  "intervalle_s": 1.0,
+  "delai_http_s": 0.8,
+  "roi": [0, 0, 640, 480],
+  "masques": [],
+  "seuil_pixel": 25,
+  "alpha": 0.05,
+  "seuil_fraction": 0.02,
+  "seuil_global": 0.6,
+  "persistance_n": 3,
+  "anti_rafale_s": 30.0,
+  "moteur": "auto",
+  "mode_alerte": "factice",
+  "canaux": ["sms"]
+}

@@ -1,0 +1,6 @@
+# Versions à figer (==) par pip freeze après un essai réussi sur un poste du laboratoire (CC6).
+numpy>=2.0
+numba>=0.63
+pillow>=11.0
+requests>=2.32
+pytest>=8.0

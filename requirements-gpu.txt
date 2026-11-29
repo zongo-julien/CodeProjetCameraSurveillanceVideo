@@ -1,0 +1,2 @@
+# Dépendance optionnelle : moteur numba sur GPU (CUDA). Installée par setup.bat seulement si nvidia-smi est présent.
+numba-cuda
