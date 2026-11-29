@@ -1,7 +1,5 @@
 Systeme de videosurveillance · Projet de conception 6GEI311 (UQAC, automne 2026)
-Equipe : Zongo T Julien (GUI, configuration, CAMERA, API), Zongo A T Razack (CALCUL, MAIN, installation)
-Conception : docs/3.0-Composantes_6GEI311_V2.1.pdf
-Claude Code : regles dans CLAUDE.md, prompts dans docs/PROMPTS_CLAUDE_CODE.md
+Equipe titans : Zongo T Julien , Zongo A T Razack 
 
 1. Installation (Windows, Python 3.14)
    Double-cliquer sur setup.bat, ou dans un terminal a la racine du projet :
