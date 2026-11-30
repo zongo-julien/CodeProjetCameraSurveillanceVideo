@@ -9,6 +9,7 @@ Responsable : Abdoul Razack Zongo. Référence : document « 3.0 Composantes » 
 """
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional
@@ -42,13 +43,54 @@ class MoteurCalcul(ABC):
         """
 
 
+def _compte_voisins(hauteur: int, largeur: int) -> np.ndarray:
+    """Nombre de voisins disponibles dans la fenêtre 3 x 3 de chaque pixel (9, 6 au bord, 4 au coin)."""
+    lignes = np.full(hauteur, 3.0, dtype=np.float32)
+    colonnes = np.full(largeur, 3.0, dtype=np.float32)
+    lignes[[0, -1]] = 2.0
+    colonnes[[0, -1]] = 2.0
+    return np.outer(lignes, colonnes)
+
+
+def lisser_3x3(image: np.ndarray, compte: Optional[np.ndarray] = None) -> np.ndarray:
+    """Moyenne 3 x 3 en float32 ; sur le bord, moyenne des voisins disponibles (étape 2).
+
+    Filtre séparable : somme sur trois lignes, puis sur trois colonnes, puis division par le
+    nombre de voisins réellement présents.
+    """
+    x = image.astype(np.float32)
+    lignes = x.copy()
+    lignes[1:, :] += x[:-1, :]
+    lignes[:-1, :] += x[1:, :]
+    somme = lignes.copy()
+    somme[:, 1:] += lignes[:, :-1]
+    somme[:, :-1] += lignes[:, 1:]
+    if compte is None:
+        compte = _compte_voisins(*x.shape)
+    return somme / compte
+
+
 class MoteurNumpy(MoteurCalcul):
     """Moteur CPU en NumPy : version de référence et repli."""
 
     nom = "numpy"
 
+    def __init__(self) -> None:
+        self._compte = _compte_voisins(HAUTEUR, LARGEUR)
+
     def compter_changements(self, pixels: np.ndarray, etat: EtatDetection) -> int:
-        raise NotImplementedError("À réaliser (section 2.4, étapes 1 à 6)")
+        compte = self._compte if pixels.shape == self._compte.shape else None
+        lissee = lisser_3x3(pixels, compte)                                  # étape 2 : L
+        if not etat.initialisee or etat.reference is None:                   # étape 1 : B = L, f = 0
+            etat.reference = lissee
+            etat.initialisee = True
+            return 0
+        difference = np.abs(lissee - etat.reference)                         # étape 3 : D = |L - B|
+        changes = (difference > etat.seuil_pixel) & etat.masque_k            # étape 4
+        nombre = int(np.count_nonzero(changes))
+        etat.reference *= (1.0 - etat.alpha)                                 # étape 6, sur place
+        etat.reference += np.float32(etat.alpha) * lissee
+        return nombre
 
 
 class MoteurNumba(MoteurCalcul):
@@ -87,7 +129,19 @@ class CalculDetection:
         self.etat.initialisee = False
 
     def traiter(self, image: Image) -> ResultatMesure:
-        raise NotImplementedError("À réaliser : f = C / N_K, durée du calcul")
+        """Étapes 1 à 7 : mesure f = C / N_K et durée du calcul (en millisecondes)."""
+        debut = time.perf_counter()
+        nombre = self.moteur.compter_changements(image.pixels, self.etat)
+        n_k = int(np.count_nonzero(self.etat.masque_k))
+        fraction = nombre / n_k if n_k > 0 else 0.0
+        duree_ms = (time.perf_counter() - debut) * 1000.0
+        return ResultatMesure(
+            id_image=image.id_image,
+            horodatage=image.horodatage,
+            fraction_changee=fraction,
+            duree_calcul_ms=duree_ms,
+            duree_noyau_ms=getattr(self.moteur, "derniere_duree_noyau_ms", None),
+        )
 
 
 def choisir_moteur(demande: str) -> tuple[MoteurCalcul, Optional[str]]:

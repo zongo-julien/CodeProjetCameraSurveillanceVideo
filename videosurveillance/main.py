@@ -71,9 +71,54 @@ class Decideur:
         self.derniere_alerte: Optional[float] = None
         self.dernier_horodatage: Optional[float] = None
 
+    def _anti_rafale_ecoule(self, maintenant: float) -> bool:
+        return self.derniere_alerte is None or maintenant - self.derniere_alerte >= self.anti_rafale_s
+
     def traiter(self, resultat: ResultatMesure) -> Decision:
-        """Applique, dans l'ordre : changement global, continuité, seuil, persistance et anti-rafale."""
-        raise NotImplementedError("À réaliser (section 2.2, logique de décision)")
+        """Applique, dans l'ordre : changement global, continuité, seuil, persistance et anti-rafale.
+
+        Les durées se mesurent sur l'horodatage des mesures (heure d'acquisition de l'image).
+        Quand la décision est CHANGEMENT_GLOBAL, l'appelant envoie Reinitialiser à CALCUL.
+        """
+        maintenant = resultat.horodatage
+        fraction = resultat.fraction_changee
+        precedent, self.dernier_horodatage = self.dernier_horodatage, maintenant
+
+        # ALERTE dure tant que le délai anti-rafale n'est pas écoulé (tableau 10).
+        if self.etat == "ALERTE" and self._anti_rafale_ecoule(maintenant):
+            self.etat = "REPOS"
+
+        # 1. Changement global : aucune alerte, compteur remis à zéro.
+        if fraction > self.seuil_global:
+            self._remettre_compteur()
+            return Decision.CHANGEMENT_GLOBAL
+
+        # 2. Continuité : un écart de plus de deux intervalles remet le compteur à zéro.
+        if precedent is not None and maintenant - precedent > 2 * self.intervalle_s:
+            self._remettre_compteur()
+
+        # 3. Seuil de détection.
+        if fraction > self.seuil_fraction:
+            self.compteur += 1
+            if self.etat == "REPOS":
+                self.etat = "SUSPECT"
+        else:
+            self._remettre_compteur()
+
+        # 4. Persistance et anti-rafale.
+        if self.compteur >= self.persistance_n:
+            self.compteur = 0
+            if self._anti_rafale_ecoule(maintenant):
+                self.derniere_alerte = maintenant
+                self.etat = "ALERTE"
+                return Decision.ALERTE
+            return Decision.DETECTION_SANS_ENVOI
+        return Decision.AUCUNE
+
+    def _remettre_compteur(self) -> None:
+        self.compteur = 0
+        if self.etat == "SUSPECT":
+            self.etat = "REPOS"
 
 
 class SuperviseurCalcul:
