@@ -16,7 +16,9 @@ from typing import Optional
 
 import numpy as np
 
-from videosurveillance.messages import ConfigCalcul, Image, ResultatMesure
+from videosurveillance.messages import (
+    Arret, ConfigCalcul, ErreurCalcul, Image, Pret, Reinitialiser, ResultatMesure,
+)
 
 HAUTEUR, LARGEUR = 480, 640
 
@@ -118,10 +120,13 @@ class CalculDetection:
     def __init__(self, moteur: MoteurCalcul, config: ConfigCalcul) -> None:
         self.moteur = moteur
         self.etat = EtatDetection()
+        self.n_k: int = 0                                    # nombre de pixels comptés (dans K)
         self.configurer(config)
 
     def configurer(self, config: ConfigCalcul) -> None:
         self.etat.masque_k = construire_masque(config)
+        # N_K ne change qu'avec la configuration : on le compte ici, une fois, et non à chaque image.
+        self.n_k = int(np.count_nonzero(self.etat.masque_k))
         self.etat.seuil_pixel = config.seuil_pixel
         self.etat.alpha = config.alpha
 
@@ -132,8 +137,7 @@ class CalculDetection:
         """Étapes 1 à 7 : mesure f = C / N_K et durée du calcul (en millisecondes)."""
         debut = time.perf_counter()
         nombre = self.moteur.compter_changements(image.pixels, self.etat)
-        n_k = int(np.count_nonzero(self.etat.masque_k))
-        fraction = nombre / n_k if n_k > 0 else 0.0
+        fraction = nombre / self.n_k if self.n_k > 0 else 0.0
         duree_ms = (time.perf_counter() - debut) * 1000.0
         return ResultatMesure(
             id_image=image.id_image,
@@ -152,6 +156,92 @@ def choisir_moteur(demande: str) -> tuple[MoteurCalcul, Optional[str]]:
     return MoteurNumpy(), "moteur numba pas encore réalisé"
 
 
+def chauffer(moteur: MoteurCalcul) -> None:
+    """Fait tourner le moteur sur deux images factices, avec un état à part (section 2.4, étape 4).
+
+    Pour numba, le premier appel déclenche la compilation du noyau : on la fait ici, avant Pret,
+    pour qu'elle ne compte dans aucun cycle (ENF-P1). Pour NumPy, cela ne coûte que quelques
+    millisecondes. L'état réel (référence, masque) n'est pas touché.
+    """
+    etat = EtatDetection(masque_k=np.ones((HAUTEUR, LARGEUR), dtype=bool))
+    image = np.zeros((HAUTEUR, LARGEUR), dtype=np.uint8)
+    moteur.compter_changements(image, etat)                  # 1re image : initialisation
+    moteur.compter_changements(image, etat)                  # 2e image : chemin complet
+
+
+def verifier_pixels(pixels: object) -> Optional[str]:
+    """Renvoie None si l'image a le format attendu, sinon la description du problème (tableau 23)."""
+    if not isinstance(pixels, np.ndarray):
+        return f"image ignorée : un tableau NumPy était attendu, reçu {type(pixels).__name__}"
+    if pixels.dtype != np.uint8 or pixels.shape != (HAUTEUR, LARGEUR):
+        return (f"image ignorée : uint8 de forme ({HAUTEUR}, {LARGEUR}) attendu, "
+                f"reçu {pixels.dtype} de forme {pixels.shape}")
+    return None
+
+
 def executer(taches, resultats, moteur: str, config: ConfigCalcul) -> None:
-    """Point d'entrée du processus CALCUL (cible de multiprocessing.Process)."""
-    raise NotImplementedError("À réaliser : choix du moteur, chauffe, Pret, boucle jusqu'à Arret")
+    """Point d'entrée du processus CALCUL (cible de multiprocessing.Process).
+
+    Déroulement (section 2.4) : choix du moteur, chauffe, envoi de Pret, puis traitement des
+    messages de la file des tâches, un à la fois, jusqu'au message Arret.
+
+    Aucune exception ne sort de cette fonction : chaque problème est renvoyé à MAIN sous la
+    forme d'une ErreurCalcul (tableau 23), car CALCUL ne journalise rien lui-même.
+    """
+    # 1. Démarrage. Si le démarrage échoue, MAIN reçoit une ErreurCalcul au lieu de Pret.
+    try:
+        moteur_retenu, raison_repli = choisir_moteur(moteur)
+        chauffer(moteur_retenu)
+        calcul = CalculDetection(moteur_retenu, config)
+    except Exception as erreur:  # tout échec doit être signalé à MAIN
+        resultats.put(ErreurCalcul(None, f"démarrage de CALCUL impossible : {erreur!r}"))
+        return
+    resultats.put(Pret(moteur=moteur_retenu.nom, raison_repli=raison_repli))
+
+    # 2. Boucle : un message à la fois, jusqu'à Arret.
+    while True:
+        message = taches.get()
+        if isinstance(message, Arret):
+            return
+        if isinstance(message, Image):
+            _traiter_image(calcul, message, resultats)
+        elif isinstance(message, ConfigCalcul):
+            _appliquer_config(calcul, message, resultats)
+        elif isinstance(message, Reinitialiser):
+            calcul.reinitialiser()
+        else:
+            resultats.put(ErreurCalcul(None, f"message inconnu ignoré : {type(message).__name__}"))
+
+
+def _appliquer_config(calcul: CalculDetection, config: ConfigCalcul, resultats) -> None:
+    """Config : nouveau masque K et nouveaux paramètres, sans effacer la référence."""
+    try:
+        calcul.configurer(config)
+    except Exception as erreur:
+        resultats.put(ErreurCalcul(None, f"configuration refusée : {erreur!r}"))
+        return
+    if calcul.n_k == 0:
+        resultats.put(ErreurCalcul(None, "configuration invalide : la zone d'intérêt ne compte aucun pixel"))
+
+
+def _traiter_image(calcul: CalculDetection, image: Image, resultats) -> None:
+    """Image : une mesure, ou une ErreurCalcul si l'image ou la configuration ne convient pas."""
+    probleme = verifier_pixels(image.pixels)
+    if probleme is not None:
+        resultats.put(ErreurCalcul(image.id_image, probleme))
+        return
+    if calcul.n_k == 0:                                      # la fraction n'est pas calculée
+        resultats.put(ErreurCalcul(image.id_image, "zone d'intérêt vide : aucune mesure"))
+        return
+    try:
+        resultats.put(calcul.traiter(image))
+    except Exception as erreur:
+        if calcul.moteur.nom == MoteurNumpy.nom:
+            resultats.put(ErreurCalcul(image.id_image, f"calcul impossible : {erreur!r}"))
+            return
+        # Moteur numba défaillant en cours de session : repli sur NumPy pour le reste de la
+        # session. La référence était dans la mémoire du GPU : on repart de l'image suivante.
+        calcul.moteur = MoteurNumpy()
+        calcul.reinitialiser()
+        resultats.put(ErreurCalcul(
+            image.id_image, f"moteur numba défaillant ({erreur!r}) : repli sur NumPy, référence réinitialisée"))
