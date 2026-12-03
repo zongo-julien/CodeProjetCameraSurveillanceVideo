@@ -101,6 +101,7 @@ class ResultatCanal:
     nombre_essais: int = 1
     categorie_erreur: Optional[str] = None               # "temporaire", "definitive", "configuration"
     duree_ms: float = 0.0
+    message: str = ""                                    # pour l'opérateur : quoi corriger (sans secret)
 
 
 @dataclass
