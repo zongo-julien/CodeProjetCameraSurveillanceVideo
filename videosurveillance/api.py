@@ -38,6 +38,13 @@ _CHAMPS_IDENTIFIANTS = ("twilio_identifiant_compte", "twilio_cle_sid", "twilio_c
 
 POINT = "•"
 
+# Compte d'essai Twilio : le corps libre est refusé (erreur 572006). Body doit être le nom d'un
+# de ces modèles prédéfinis ; Twilio envoie alors son propre texte, sans la date ni la proportion.
+# Source : https://www.twilio.com/docs/usage/trials/try-out-sms
+MODELES_ESSAI_TWILIO = ("sms_2fa", "sms_appointment_reminders", "sms_order_confirmation", "sms_delivery_updates",
+                        "sms_customer_support", "sms_marketing_promotions", "sms_event_notifications",
+                        "sms_account_alerts", "sms_feedback_surveys", "sms_internal_alerts")
+
 # Format attendu de chaque champ (préfixe), pour un diagnostic qui n'affiche jamais la valeur.
 PREFIXES = {"twilio_identifiant_compte": ("AC",), "twilio_cle_sid": ("SK", "AC"), "sendgrid_cle_api": ("SG.",),
             "twilio_numero_expediteur": ("+",)}
@@ -73,6 +80,7 @@ class ParametresAlerte:
     identifiants: dict[str, str] = field(default_factory=dict, repr=False)
     expediteurs: dict[str, str] = field(default_factory=dict)
     destinataires: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    modele_essai_sms: str = ""        # vide : texte libre (compte payant) ; sinon modèle d'essai Twilio
 
     @classmethod
     def depuis(cls, config: dict[str, Any], secrets: dict[str, Any]) -> "ParametresAlerte":
@@ -89,7 +97,9 @@ class ParametresAlerte:
                    expediteurs={"sms": texte("twilio_numero_expediteur"),
                                 "courriel": texte("courriel_expediteur")},
                    destinataires={"sms": liste("destinataires_sms"),
-                                  "courriel": liste("destinataires_courriel")})
+                                  "courriel": liste("destinataires_courriel")},
+                   modele_essai_sms="" if texte("twilio_modele_essai").startswith("<")
+                   else texte("twilio_modele_essai"))
 
 
 # ----------------------------------------------------------------------------------------
@@ -237,6 +247,10 @@ class Canal(ABC):
             return self.parametres.expediteurs.get("courriel") or ""
         return ""
 
+    def erreur_configuration(self) -> Optional[str]:
+        """Autre réglage invalide qui empêche l'envoi (aucune requête) ; None s'il n'y en a pas."""
+        return None
+
     def champs_manquants(self) -> list[str]:
         """Champs vides ou encore entre < > : le canal n'envoie alors aucune requête."""
         return [cle for cle in self.champs_requis if etat_champ(cle, self.valeur(cle)) in ("vide", "modele")]
@@ -251,10 +265,13 @@ class Canal(ABC):
             return ResultatCanal(canal=self.nom, destinataire_masque=masque, succes=True,
                                  code_http=self.code_succes, identifiant_message=identifiant,
                                  nombre_essais=essais, duree_ms=duree_ms,
-                                 message=f"Accepté par {self.service}.")
+                                 message=self._message_succes())
         return ResultatCanal(canal=self.nom, destinataire_masque=masque, succes=False, code_http=echec.code_http,
                              nombre_essais=essais, categorie_erreur=echec.categorie, duree_ms=duree_ms,
                              message=echec.message)
+
+    def _message_succes(self) -> str:
+        return f"Accepté par {self.service}."
 
     def _essai(self, demande: DemandeAlerte, destinataire: str) -> Any:
         try:
@@ -315,7 +332,27 @@ class CanalSMS(Canal):
         21606: "Le numéro expéditeur ne peut pas envoyer de SMS : vérifier twilio_numero_expediteur.",
         21659: "Le numéro expéditeur n'appartient pas au compte Twilio : vérifier twilio_numero_expediteur.",
         21212: "Numéro expéditeur invalide : vérifier twilio_numero_expediteur.",
+        572005: "Compte d'essai Twilio : la vérification de ce numéro n'est pas terminée (Verified Caller IDs).",
+        572006: ("Compte d'essai Twilio : texte libre refusé. Indiquer un modèle d'essai dans "
+                 "twilio_modele_essai (secrets.json), par exemple sms_internal_alerts."),
     }
+
+    @property
+    def modele_essai(self) -> str:
+        return (self.parametres.modele_essai_sms or "").strip()
+
+    def erreur_configuration(self) -> Optional[str]:
+        modele = self.modele_essai
+        if modele and modele not in MODELES_ESSAI_TWILIO:
+            return (f"Modèle d'essai Twilio inconnu « {modele} » dans twilio_modele_essai : choisir parmi "
+                    + ", ".join(MODELES_ESSAI_TWILIO) + ", ou laisser vide pour un compte payant.")
+        return None
+
+    def _message_succes(self) -> str:
+        if self.modele_essai:
+            return (f"Accepté par Twilio (compte d'essai : modèle {self.modele_essai}, "
+                    "texte fixé par Twilio, sans la date ni la proportion).")
+        return "Accepté par Twilio."
 
     @staticmethod
     def rediger(demande: DemandeAlerte) -> str:
@@ -330,7 +367,7 @@ class CanalSMS(Canal):
         url = URL_TWILIO.format(compte=self.valeur("twilio_identifiant_compte"))
         return self.session.post(url,
                                  data={"To": destinataire, "From": self.valeur("twilio_numero_expediteur"),
-                                       "Body": self.rediger(demande)},
+                                       "Body": self.modele_essai or self.rediger(demande)},
                                  auth=(self.valeur("twilio_cle_sid"), self.valeur("twilio_cle_secret")),
                                  timeout=self.politique.delai_requete_s, verify=True)
 
@@ -451,6 +488,9 @@ class ServiceAlerteTwilio(ServiceAlerte):
         if manquants:
             return [self._non_configure(nom, "Canal non configuré : champ vide ou encore entre < > dans secrets.json : "
                                              + ", ".join(manquants) + ".")]
+        erreur = canal.erreur_configuration()
+        if erreur:
+            return [self._non_configure(nom, erreur)]
         destinataires = self.parametres.destinataires.get(nom) or []
         if not destinataires:
             return [self._non_configure(nom, "Canal non configuré : aucun destinataire.")]

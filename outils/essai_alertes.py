@@ -3,6 +3,7 @@
 À lancer à la main depuis la racine du projet (ne fait pas partie de pytest) :
     python -m outils.essai_alertes --sms --courriel
     python -m outils.essai_alertes --courriel --oui        (sans confirmation)
+    python -m outils.essai_alertes --sms --modele-essai sms_internal_alerts   (compte d'essai Twilio)
 
 Les identifiants et les destinataires sont lus dans secrets.json par GestionnaireConfig.
 Aucune valeur de secrets.json n'est affichée : seulement les champs définis ou absents,
@@ -34,6 +35,8 @@ def main(arguments: list[str] | None = None) -> int:
     lecteur = argparse.ArgumentParser(description="Envoie une alerte d'essai réelle (Twilio, SendGrid).")
     lecteur.add_argument("--sms", action="store_true", help="envoyer par SMS (Twilio)")
     lecteur.add_argument("--courriel", action="store_true", help="envoyer par courriel (SendGrid)")
+    lecteur.add_argument("--modele-essai", metavar="NOM",
+                         help="compte d'essai Twilio : modèle prédéfini à envoyer (remplace twilio_modele_essai)")
     lecteur.add_argument("--oui", action="store_true", help="ne pas demander de confirmation")
     args = lecteur.parse_args(arguments)
     canaux = [c for c, actif in (("sms", args.sms), ("courriel", args.courriel)) if actif]
@@ -50,6 +53,8 @@ def main(arguments: list[str] | None = None) -> int:
         print(f"secrets.json illisible ({type(exc).__name__}).")
         return 2
     parametres = ParametresAlerte.depuis({"canaux": canaux}, secrets)
+    if args.modele_essai is not None:
+        parametres.modele_essai_sms = args.modele_essai.strip()
 
     print("Champs de secrets.json (valeurs jamais affichées) :")
     for canal, champs in (("sms", SECRETS_SMS), ("courriel", SECRETS_COURRIEL)):
@@ -59,6 +64,9 @@ def main(arguments: list[str] | None = None) -> int:
     for canal in canaux:
         masques = [masquer_destinataire(d) for d in parametres.destinataires.get(canal, [])]
         print(f"Destinataires {canal} : {', '.join(masques) or 'aucun'}")
+    if "sms" in canaux:
+        modele = parametres.modele_essai_sms
+        print(f"Texte du SMS : {'modèle d’essai Twilio ' + modele if modele else 'texte libre (compte payant)'}")
 
     if not args.oui:
         reponse = input("Envoyer une alerte d'essai réelle maintenant ? (o/n) ").strip().lower()

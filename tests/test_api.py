@@ -351,3 +351,51 @@ def test_etat_champ():
     assert etat_champ("twilio_cle_sid", COMPTE) == "defini"             # Account SID accepté avec l'Auth Token
     assert etat_champ("sendgrid_cle_api", "abc") == "format"
     assert etat_champ("courriel_expediteur", "pas-une-adresse") == "format"
+
+
+# ---------------------------------------------------------------------------------------
+# Compte d'essai Twilio : modèle prédéfini au lieu du texte libre
+# ---------------------------------------------------------------------------------------
+
+
+def test_modele_essai_envoye_dans_body():
+    session = FausseSession(sms_ok("SM7"))
+    svc, _ = service(session)
+    svc.parametres.modele_essai_sms = "sms_internal_alerts"
+    r = svc.envoyer(demande()).resultats[0]
+    assert r.succes and "modèle sms_internal_alerts" in r.message
+    assert session.appels[0][1]["data"]["Body"] == "sms_internal_alerts"
+
+
+def test_sans_modele_texte_libre_par_defaut():
+    assert ParametresAlerte.depuis({"canaux": ["sms"]}, {}).modele_essai_sms == ""
+    secrets = {"twilio_modele_essai": " sms_account_alerts "}
+    assert ParametresAlerte.depuis({}, secrets).modele_essai_sms == "sms_account_alerts"
+
+
+def test_modele_essai_inconnu_aucune_requete():
+    session = FausseSession()
+    svc, _ = service(session)
+    svc.parametres.modele_essai_sms = "mon_modele"
+    r = svc.envoyer(demande()).resultats[0]
+    assert session.appels == [] and r.categorie_erreur == "configuration" and "sms_internal_alerts" in r.message
+
+
+def test_572006_texte_libre_refuse_en_essai():
+    session = FausseSession(FausseReponse(400, {"code": 572006, "message": "Invalid template name"}))
+    svc, dormeur = service(session)
+    r = svc.envoyer(demande()).resultats[0]
+    assert r.categorie_erreur == "definitive" and r.nombre_essais == 1 and dormeur.attentes == []
+    assert "twilio_modele_essai" in r.message and "572006" in r.message
+
+
+def test_succes_global_si_un_canal_reussit():
+    """Tableau 28 : vrai si au moins un destinataire est atteint sur au moins un canal."""
+    session = FausseSession(FausseReponse(400, {"code": 572006}), FausseReponse(202))
+    svc, _ = service(session, canaux=("sms", "courriel"))
+    rapport = svc.envoyer(demande())
+    assert [r.succes for r in rapport.resultats] == [False, True] and rapport.succes_global
+
+
+def test_modele_essai_espace_reserve_ignore():
+    assert ParametresAlerte.depuis({}, {"twilio_modele_essai": "<VIDE_OU_MODELE_ESSAI>"}).modele_essai_sms == ""
