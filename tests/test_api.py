@@ -329,3 +329,25 @@ def test_journal_sans_destinataire_complet_ni_secret(caplog):
     assert "+1••••••1234" in texte and "a•••@exemple.com" in texte
     for interdit in (NUMERO, COURRIEL, COMPTE, CLE_SID, CLE_SECRET, CLE_SENDGRID, "api.twilio.com", "Authorization"):
         assert interdit not in texte
+
+
+@pytest.mark.parametrize("valeur", ["<IDENTIFIANT_COMPTE>", "<AC" + "0" * 32 + ">", "<>"])
+def test_valeur_entre_chevrons_aucune_requete(valeur):
+    """Une valeur de secrets.exemple.json (ou une vraie valeur laissée entre < >) n'est jamais envoyée."""
+    session = FausseSession()
+    svc, _ = service(session)
+    svc.parametres.identifiants["twilio_identifiant_compte"] = valeur
+    r = svc.envoyer(demande()).resultats[0]
+    assert session.appels == [] and r.categorie_erreur == "configuration"
+    assert "twilio_identifiant_compte" in r.message and "< >" in r.message
+
+
+def test_etat_champ():
+    from videosurveillance.api import etat_champ
+    assert etat_champ("twilio_identifiant_compte", COMPTE) == "defini"
+    assert etat_champ("twilio_identifiant_compte", "") == "vide"
+    assert etat_champ("twilio_identifiant_compte", "<IDENTIFIANT_COMPTE>") == "modele"
+    assert etat_champ("twilio_identifiant_compte", "SK123") == "format"
+    assert etat_champ("twilio_cle_sid", COMPTE) == "defini"             # Account SID accepté avec l'Auth Token
+    assert etat_champ("sendgrid_cle_api", "abc") == "format"
+    assert etat_champ("courriel_expediteur", "pas-une-adresse") == "format"

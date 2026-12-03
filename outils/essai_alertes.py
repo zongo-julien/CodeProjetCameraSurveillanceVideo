@@ -16,10 +16,18 @@ import sys
 from datetime import datetime
 
 from videosurveillance import journal
-from videosurveillance.api import (SECRETS_COURRIEL, SECRETS_SMS, ParametresAlerte, ServiceAlerteTwilio,
-                                   masquer_destinataire)
+from videosurveillance.api import (PREFIXES, SECRETS_COURRIEL, SECRETS_SMS, ParametresAlerte, ServiceAlerteTwilio,
+                                   etat_champ, masquer_destinataire)
 from videosurveillance.configuration import GestionnaireConfig
 from videosurveillance.messages import DemandeAlerte
+
+DIAGNOSTICS = {
+    "defini": lambda cle: "défini",
+    "vide": lambda cle: "VIDE : à remplir",
+    "modele": lambda cle: "ENTRE < > : remplacer par la vraie valeur, sans les chevrons",
+    "format": lambda cle: ("FORMAT INATTENDU : adresse de courriel attendue" if cle == "courriel_expediteur"
+                           else "FORMAT INATTENDU : doit commencer par " + " ou ".join(PREFIXES[cle])),
+}
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -47,9 +55,7 @@ def main(arguments: list[str] | None = None) -> int:
     for canal, champs in (("sms", SECRETS_SMS), ("courriel", SECRETS_COURRIEL)):
         if canal in canaux:
             for cle in champs:
-                valeur = secrets.get(cle)
-                defini = isinstance(valeur, str) and valeur.strip() and not valeur.strip().startswith("<")
-                print(f"  {cle:28} {'défini' if defini else 'ABSENT'}")
+                print(f"  {cle:28} {DIAGNOSTICS[etat_champ(cle, secrets.get(cle))](cle)}")
     for canal in canaux:
         masques = [masquer_destinataire(d) for d in parametres.destinataires.get(canal, [])]
         print(f"Destinataires {canal} : {', '.join(masques) or 'aucun'}")

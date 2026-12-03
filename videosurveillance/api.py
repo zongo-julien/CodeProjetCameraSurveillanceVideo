@@ -38,6 +38,28 @@ _CHAMPS_IDENTIFIANTS = ("twilio_identifiant_compte", "twilio_cle_sid", "twilio_c
 
 POINT = "•"
 
+# Format attendu de chaque champ (préfixe), pour un diagnostic qui n'affiche jamais la valeur.
+PREFIXES = {"twilio_identifiant_compte": ("AC",), "twilio_cle_sid": ("SK", "AC"), "sendgrid_cle_api": ("SG.",),
+            "twilio_numero_expediteur": ("+",)}
+
+
+def etat_champ(cle: str, valeur: Any) -> str:
+    """« defini », « vide », « modele » (encore <...> de secrets.exemple.json) ou « format ».
+
+    Une valeur entre chevrons n'est jamais envoyée : c'est un espace réservé, ou une vraie
+    valeur laissée entre < et > par erreur.
+    """
+    if not isinstance(valeur, str) or not valeur.strip():
+        return "vide"
+    v = valeur.strip()
+    if v.startswith("<") or v.endswith(">"):
+        return "modele"
+    if cle == "courriel_expediteur" and "@" not in v:
+        return "format"
+    if cle in PREFIXES and not v.startswith(PREFIXES[cle]):
+        return "format"
+    return "defini"
+
 
 class ServiceAlerte(ABC):
     @abstractmethod
@@ -216,7 +238,8 @@ class Canal(ABC):
         return ""
 
     def champs_manquants(self) -> list[str]:
-        return [cle for cle in self.champs_requis if not self.valeur(cle).strip()]
+        """Champs vides ou encore entre < > : le canal n'envoie alors aucune requête."""
+        return [cle for cle in self.champs_requis if etat_champ(cle, self.valeur(cle)) in ("vide", "modele")]
 
     def envoyer(self, demande: DemandeAlerte, destinataire: str) -> ResultatCanal:
         """Envoi à un destinataire, réessais compris. Ne lève jamais d'exception."""
@@ -426,7 +449,7 @@ class ServiceAlerteTwilio(ServiceAlerte):
         canal = classe(self.parametres, self.session, self.politique)
         manquants = canal.champs_manquants()
         if manquants:
-            return [self._non_configure(nom, "Canal non configuré : champ absent dans secrets.json : "
+            return [self._non_configure(nom, "Canal non configuré : champ vide ou encore entre < > dans secrets.json : "
                                              + ", ".join(manquants) + ".")]
         destinataires = self.parametres.destinataires.get(nom) or []
         if not destinataires:
