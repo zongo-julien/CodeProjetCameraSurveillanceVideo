@@ -117,8 +117,10 @@ def test_moteur_numba_defaillant_bascule_sur_numpy(monkeypatch):
     sortie = _lancer([_image(1, 0), _image(2, 0), _image(3, 255)], moteur="numba")
     assert sortie[0] == Pret(moteur="numba", raison_repli=None)
     assert isinstance(sortie[1], ErreurCalcul) and "repli sur NumPy" in sortie[1].description
+    # Nouveau Pret : MAIN affiche le moteur NumPy et la raison du repli.
+    assert sortie[2].moteur == "numpy" and "défaillant" in sortie[2].raison_repli
     # Référence réinitialisée : l'image 2 devient la référence (f = 0), l'image 3 est mesurée par NumPy.
-    assert [r.fraction_changee for r in sortie[2:]] == [0.0, 1.0]
+    assert [r.fraction_changee for r in sortie[3:]] == [0.0, 1.0]
 
 
 def test_demarrage_impossible_donne_une_erreur_au_lieu_de_pret(monkeypatch):

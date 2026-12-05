@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 
+from videosurveillance import calcul as calcul_module
 from videosurveillance.calcul import CalculDetection, MoteurNumpy, construire_masque, lisser_3x3
 from videosurveillance.messages import ConfigCalcul, Image
 
@@ -102,7 +103,148 @@ def test_reinitialiser_prend_l_image_suivante_comme_reference():
     assert calcul.traiter(_image(blanc, 3, 2.0)).fraction_changee == 0.0
 
 
-@pytest.mark.a_realiser
-@pytest.mark.skip(reason="à réaliser : MoteurNumba (simulateur CUDA : NUMBA_ENABLE_CUDASIM=1)")
+# ------------------------------------------------------------------ moteur numba (A6)
+# Sans GPU, ces tests utilisent le simulateur CUDA : set NUMBA_ENABLE_CUDASIM=1 avant pytest
+# (c'est le cas dans l'intégration continue). Le simulateur exécute chaque fil en Python : les
+# images sont donc petites. Sur un poste avec une carte NVIDIA, les mêmes tests tournent sur le GPU.
+
+
+def _cuda_utilisable():
+    try:
+        from numba import cuda
+        return cuda if cuda.is_available() else None
+    except Exception:                                    # numba absent, bibliothèques CUDA introuvables
+        return None
+
+
+CUDA = _cuda_utilisable()
+avec_cuda = pytest.mark.skipif(CUDA is None, reason="numba.cuda indisponible : lancer avec NUMBA_ENABLE_CUDASIM=1")
+
+
+def _sequence(forme=(24, 32), n=6):
+    """Fond bruité et carré clair qui se déplace : même suite d'images pour les deux moteurs."""
+    generateur = np.random.default_rng(3)
+    fond = generateur.integers(60, 140, forme).astype(np.int16)
+    images = []
+    for i in range(n):
+        image = fond.copy()
+        x = (i * 3) % (forme[1] // 2)
+        image[forme[0] // 4:forme[0] // 2, x:x + forme[1] // 4] = 240
+        image += generateur.integers(-3, 4, forme)
+        images.append(np.clip(image, 0, 255).astype(np.uint8))
+    return images
+
+
+def _masque(forme=(24, 32)):
+    k = np.zeros(forme, dtype=bool)
+    k[2:forme[0] - 2, 3:forme[1] - 3] = True                     # zone d'intérêt
+    k[0:6, 0:8] = False                                          # masque d'exclusion
+    return k
+
+
+@avec_cuda
 def test_parite_numpy_numba():
-    """Les deux moteurs donnent le même nombre de pixels changés, à une tolérance près au seuil."""
+    """Les deux moteurs donnent le même nombre de pixels changés, à une tolérance près au seuil (CC8)."""
+    from videosurveillance.calcul import EtatDetection, MoteurNumba
+    numpy, numba = MoteurNumpy(), MoteurNumba()
+    etat_numpy = EtatDetection(masque_k=_masque(), seuil_pixel=25, alpha=0.05)
+    etat_numba = EtatDetection(masque_k=_masque(), seuil_pixel=25, alpha=0.05)
+    comptes = []
+    for image in _sequence():
+        attendu = numpy.compter_changements(image, etat_numpy)
+        obtenu = numba.compter_changements(image, etat_numba)
+        assert abs(attendu - obtenu) <= max(1, attendu // 1000)
+        comptes.append(attendu)
+    assert comptes[0] == 0 and all(c > 0 for c in comptes[1:])   # la suite contient de vrais changements
+    assert numba.derniere_duree_noyau_ms is None or numba.derniere_duree_noyau_ms >= 0
+
+
+@avec_cuda
+def test_numba_initialisation_reinitialisation_et_changement_de_masque():
+    from videosurveillance.calcul import EtatDetection, MoteurNumba
+    moteur = MoteurNumba()
+    noir, blanc = np.zeros((24, 32), dtype=np.uint8), np.full((24, 32), 255, dtype=np.uint8)
+    etat = EtatDetection(masque_k=np.ones((24, 32), dtype=bool))
+    assert moteur.compter_changements(noir, etat) == 0 and etat.initialisee   # étape 1 : B = L, f = 0
+    assert moteur.compter_changements(blanc, etat) == 24 * 32
+    etat.initialisee = False                                                   # Reinitialiser
+    assert moteur.compter_changements(blanc, etat) == 0
+    assert moteur.compter_changements(noir, etat) == 24 * 32
+    etat.initialisee = False
+    assert moteur.compter_changements(noir, etat) == 0                         # référence noire
+    moitie = np.zeros((24, 32), dtype=bool)
+    moitie[:, :16] = True
+    etat.masque_k = moitie                                                     # ConfigCalcul : nouveau masque
+    assert moteur.compter_changements(blanc, etat) == 24 * 16                  # seule la moitié est comptée
+
+
+def test_choisir_numpy_demande():
+    moteur, raison = calcul_module.choisir_moteur("numpy")
+    assert isinstance(moteur, MoteurNumpy) and raison is None
+
+
+def test_choisir_repli_si_module_cuda_indisponible(monkeypatch):
+    def import_impossible():
+        raise ImportError("No module named 'numba'")
+    monkeypatch.setattr(calcul_module, "charger_cuda", import_impossible)
+    moteur, raison = calcul_module.choisir_moteur("auto")
+    assert isinstance(moteur, MoteurNumpy) and "module CUDA" in raison
+
+
+class _FauxCuda:
+    def __init__(self, disponible):
+        self.disponible = disponible
+
+    def is_available(self):
+        return self.disponible
+
+
+def test_choisir_repli_si_simulateur_ou_aucune_carte(monkeypatch):
+    monkeypatch.setattr(calcul_module, "charger_cuda", lambda: _FauxCuda(True))
+    monkeypatch.setattr(calcul_module, "simulateur_cuda_actif", lambda: True)
+    assert "simulateur" in calcul_module.choisir_moteur("numba")[1]            # numba demandé : repli, pas d'échec
+    monkeypatch.setattr(calcul_module, "simulateur_cuda_actif", lambda: False)
+    monkeypatch.setattr(calcul_module, "charger_cuda", lambda: _FauxCuda(False))
+    moteur, raison = calcul_module.choisir_moteur("auto")
+    assert isinstance(moteur, MoteurNumpy) and "aucune carte" in raison
+
+
+class _MoteurEnPanne(MoteurNumpy):
+    nom = "numba"
+
+    def __init__(self, cuda=None):
+        super().__init__()
+
+    def compter_changements(self, pixels, etat):
+        raise RuntimeError("CUDA_ERROR_NO_BINARY_FOR_GPU")
+
+
+class _MoteurFaux(MoteurNumpy):
+    nom = "numba"
+
+    def __init__(self, cuda=None):
+        super().__init__()
+
+    def compter_changements(self, pixels, etat):
+        return super().compter_changements(pixels, etat) + 50              # résultat faux
+
+
+class _MoteurJuste(MoteurNumpy):
+    nom = "numba"
+
+    def __init__(self, cuda=None):
+        super().__init__()
+
+
+def test_choisir_verifie_le_moteur_numba_sur_une_petite_image(monkeypatch):
+    monkeypatch.setattr(calcul_module, "charger_cuda", lambda: _FauxCuda(True))
+    monkeypatch.setattr(calcul_module, "simulateur_cuda_actif", lambda: False)
+    monkeypatch.setattr(calcul_module, "MoteurNumba", _MoteurEnPanne)
+    moteur, raison = calcul_module.choisir_moteur("auto")
+    assert isinstance(moteur, MoteurNumpy) and "test du moteur numba échoué" in raison and "NO_BINARY" in raison
+    monkeypatch.setattr(calcul_module, "MoteurNumba", _MoteurFaux)
+    moteur, raison = calcul_module.choisir_moteur("auto")
+    assert type(moteur) is MoteurNumpy and "différent de NumPy" in raison
+    monkeypatch.setattr(calcul_module, "MoteurNumba", _MoteurJuste)
+    moteur, raison = calcul_module.choisir_moteur("auto")
+    assert isinstance(moteur, _MoteurJuste) and raison is None                 # les trois vérifications passent
