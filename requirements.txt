@@ -1,5 +1,5 @@
 # Versions à figer (==) par pip freeze après un essai réussi sur un poste du laboratoire (CC6).
-numpy>=2.0
+numpy>=2.0,<2.5                 # numba-cuda 0.30 ne compile pas avec numpy 2.5 (np.row_stack retiré)
 numba>=0.63
 pillow>=11.0
 requests>=2.32

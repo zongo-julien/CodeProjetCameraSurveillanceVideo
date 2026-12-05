@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -95,13 +95,142 @@ class MoteurNumpy(MoteurCalcul):
         return nombre
 
 
+def charger_cuda() -> Any:
+    """Importe numba.cuda. Appelé seulement dans le processus CALCUL, au choix du moteur : le
+    processus principal n'importe jamais le module CUDA (section 2.4).
+
+    Peut lever autre chose qu'ImportError : avec le paquet numba-cuda installé sans les
+    bibliothèques CUDA de NVIDIA, l'import échoue en cherchant la bibliothèque cudart.
+    """
+    from numba import cuda
+    return cuda
+
+
+def simulateur_cuda_actif() -> bool:
+    """Vrai si le simulateur CUDA de numba est actif (NUMBA_ENABLE_CUDASIM=1) : aucun vrai GPU."""
+    try:
+        import numba
+    except ImportError:
+        return False
+    return bool(getattr(numba.config, "ENABLE_CUDASIM", False))
+
+
+# Noms globaux remplis à la création du moteur numba : le noyau doit voir le module CUDA et les
+# types numba comme des globales du module (c'est ainsi que le simulateur CUDA les remplace).
+cuda: Any = None
+float32: Any = None
+int32: Any = None
+_NOYAU: Any = None                                       # noyau CUDA, compilé à la première utilisation
+
+
+def _noyau_detection(module_cuda: Any) -> Any:
+    """Construit, une seule fois, le noyau qui fusionne les étapes 1 à 6 en une passe sur l'image."""
+    global cuda, float32, int32, _NOYAU
+    if _NOYAU is not None:
+        return _NOYAU
+    import numba
+    cuda, float32, int32 = module_cuda, numba.float32, numba.int32
+
+    @cuda.jit
+    def noyau(image, reference, masque, seuil_pixel, garde, alpha, initialiser, compte):
+        """Un fil par pixel. Lissage 3 x 3 (voisins disponibles au bord), puis :
+        - initialisation : B = L ;
+        - sinon : pixel changé si |L - B| > seuil et dans K, puis B = garde * B + alpha * L,
+          avec garde = 1 - alpha calculé sur l'hôte comme pour NumPy.
+        Le compte est agrégé dans la mémoire partagée du bloc, puis ajouté au total.
+        """
+        x, y = cuda.grid(2)
+        hauteur, largeur = image.shape
+        compte_bloc = cuda.shared.array(1, int32)
+        premier_fil = cuda.threadIdx.x == 0 and cuda.threadIdx.y == 0
+        if premier_fil:
+            compte_bloc[0] = 0
+        cuda.syncthreads()                               # tous les fils du bloc, même hors de l'image
+        if y < hauteur and x < largeur:
+            somme = float32(0.0)
+            voisins = float32(0.0)
+            for dy in range(-1, 2):
+                for dx in range(-1, 2):
+                    yy = y + dy
+                    xx = x + dx
+                    if 0 <= yy < hauteur and 0 <= xx < largeur:
+                        somme += float32(image[yy, xx])
+                        voisins += float32(1.0)
+            lisse = somme / voisins
+            if initialiser:
+                reference[y, x] = lisse
+            else:
+                if abs(lisse - reference[y, x]) > seuil_pixel and masque[y, x] != 0:
+                    cuda.atomic.add(compte_bloc, 0, 1)
+                reference[y, x] = reference[y, x] * garde + alpha * lisse
+        cuda.syncthreads()
+        if premier_fil and compte_bloc[0] > 0:
+            cuda.atomic.add(compte, 0, compte_bloc[0])
+
+    _NOYAU = noyau
+    return noyau
+
+
 class MoteurNumba(MoteurCalcul):
-    """Moteur GPU en numba (cible CUDA, paquet numba-cuda)."""
+    """Moteur GPU en numba (cible CUDA, paquet numba-cuda).
+
+    La référence et le masque K restent dans la mémoire du GPU d'une image à l'autre : seules
+    l'image courante (0,3 Mo) et le compte final transitent. La référence n'est donc pas recopiée
+    dans etat.reference ; etat.initialisee indique si elle existe. Le masque n'est recopié sur la
+    carte que s'il change (nouvel objet après une ConfigCalcul).
+    """
 
     nom = "numba"
+    BLOC = (16, 16)                                      # fils par bloc (x, y)
+
+    def __init__(self, cuda: Any = None) -> None:
+        self._cuda = cuda if cuda is not None else charger_cuda()
+        self._noyau = _noyau_detection(self._cuda)
+        self._forme: Optional[tuple[int, int]] = None
+        self._d_image: Any = None
+        self._d_reference: Any = None
+        self._d_masque: Any = None
+        self._d_compte: Any = None
+        self._masque_copie: Optional[np.ndarray] = None
+        self._zero = np.zeros(1, dtype=np.int32)
+        self._mesurer_noyau = not simulateur_cuda_actif()   # le simulateur n'a pas de vraie mesure du temps
+        self.derniere_duree_noyau_ms: Optional[float] = None
+
+    def _allouer(self, forme: tuple[int, int]) -> None:
+        cuda = self._cuda
+        self._d_image = cuda.device_array(forme, dtype=np.uint8)
+        self._d_reference = cuda.device_array(forme, dtype=np.float32)
+        self._d_masque = cuda.device_array(forme, dtype=np.uint8)
+        self._d_compte = cuda.device_array(1, dtype=np.int32)
+        self._forme = forme
+        self._masque_copie = None
 
     def compter_changements(self, pixels: np.ndarray, etat: EtatDetection) -> int:
-        raise NotImplementedError("À réaliser : noyau CUDA, mesure séparée du temps du noyau")
+        forme = (int(pixels.shape[0]), int(pixels.shape[1]))
+        if forme != self._forme:
+            self._allouer(forme)
+            etat.initialisee = False                     # pas de référence sur la carte pour cette forme
+        if etat.masque_k is not self._masque_copie:
+            self._d_masque.copy_to_device(np.ascontiguousarray(etat.masque_k, dtype=np.uint8))
+            self._masque_copie = etat.masque_k
+        self._d_image.copy_to_device(np.ascontiguousarray(pixels, dtype=np.uint8))
+        self._d_compte.copy_to_device(self._zero)
+        initialiser = not etat.initialisee
+        grille = ((forme[1] + self.BLOC[0] - 1) // self.BLOC[0], (forme[0] + self.BLOC[1] - 1) // self.BLOC[1])
+        if self._mesurer_noyau:                          # événements CUDA : durée du noyau seul, sans transferts
+            debut, fin = self._cuda.event(), self._cuda.event()
+            debut.record()
+        self._noyau[grille, self.BLOC](self._d_image, self._d_reference, self._d_masque,
+                                       np.float32(etat.seuil_pixel), np.float32(1.0 - etat.alpha),
+                                       np.float32(etat.alpha), initialiser, self._d_compte)
+        if self._mesurer_noyau:
+            fin.record()
+            fin.synchronize()
+            self.derniere_duree_noyau_ms = float(debut.elapsed_time(fin))
+        if initialiser:
+            etat.initialisee = True                      # étape 1 : B = L, f = 0
+            return 0
+        return int(self._d_compte.copy_to_host()[0])
 
 
 def construire_masque(config: ConfigCalcul) -> np.ndarray:
@@ -148,12 +277,68 @@ class CalculDetection:
         )
 
 
+def verifier_parite(moteur: MoteurCalcul, forme: tuple[int, int] = (48, 64)) -> Optional[str]:
+    """Compare le moteur à NumPy sur une petite suite d'images (section 2.4, troisième vérification).
+
+    Renvoie None si les comptes concordent, sinon la description de l'écart. La tolérance couvre
+    les pixels dont la différence est exactement au niveau du seuil (arrondis en float32).
+    """
+    generateur = np.random.default_rng(0)
+    fond = generateur.integers(40, 200, forme).astype(np.uint8)
+    objet = fond.copy()
+    objet[forme[0] // 4:forme[0] // 2, forme[1] // 4:forme[1] // 2] = 250
+    masque = np.zeros(forme, dtype=bool)
+    masque[2:-2, 2:-2] = True
+    etat_reference = EtatDetection(masque_k=masque)
+    etat_teste = EtatDetection(masque_k=masque)
+    numpy = MoteurNumpy()
+    for image in (fond, objet, fond):
+        attendu = numpy.compter_changements(image, etat_reference)
+        obtenu = moteur.compter_changements(image, etat_teste)
+        if abs(attendu - obtenu) > max(1, attendu // 1000):
+            return f"résultat différent de NumPy ({obtenu} pixels changés au lieu de {attendu})"
+    return None
+
+
+def _resume(erreur: BaseException) -> str:
+    """Type et première ligne du message, sans les longues traces des bibliothèques CUDA."""
+    message = str(erreur).strip().splitlines()[0][:150] if str(erreur).strip() else ""
+    return f"{type(erreur).__name__} : {message}" if message else type(erreur).__name__
+
+
 def choisir_moteur(demande: str) -> tuple[MoteurCalcul, Optional[str]]:
-    """Renvoie (moteur, raison_repli). 'auto' et 'numba' essaient le GPU, sinon NumPy."""
+    """Renvoie (moteur, raison_repli) ; raison_repli est None quand le moteur demandé est retenu.
+
+    « numpy » : NumPy directement. « auto » ou « numba » : trois vérifications, et la première qui
+    échoue entraîne le repli sur NumPy (jamais un échec : HYP4) :
+    1. import du module CUDA de numba ;
+    2. présence d'une carte NVIDIA compatible et de son pilote ;
+    3. même résultat que NumPy sur une petite suite d'images.
+    Le simulateur CUDA (tests sans GPU) entraîne aussi le repli : il n'y a pas de vrai GPU, et il
+    serait beaucoup trop lent sur une image de 640 x 480.
+    """
     if demande == "numpy":
         return MoteurNumpy(), None
-    # À réaliser : import de numba.cuda, cuda.is_available(), test sur une petite image
-    return MoteurNumpy(), "moteur numba pas encore réalisé"
+    try:
+        cuda = charger_cuda()
+    except Exception as erreur:                          # paquet absent, bibliothèques CUDA introuvables
+        return MoteurNumpy(), f"module CUDA de numba indisponible ({_resume(erreur)})"
+    if simulateur_cuda_actif():
+        return MoteurNumpy(), "simulateur CUDA actif : aucun vrai GPU utilisé"
+    try:
+        disponible = bool(cuda.is_available())
+    except Exception:
+        disponible = False
+    if not disponible:
+        return MoteurNumpy(), "aucune carte NVIDIA compatible détectée"
+    try:
+        moteur = MoteurNumba(cuda)
+        ecart = verifier_parite(moteur)
+    except Exception as erreur:                          # compilation, pilote, mémoire de la carte
+        return MoteurNumpy(), f"test du moteur numba échoué ({_resume(erreur)})"
+    if ecart is not None:
+        return MoteurNumpy(), f"test du moteur numba échoué : {ecart}"
+    return moteur, None
 
 
 def chauffer(moteur: MoteurCalcul) -> None:
@@ -245,3 +430,6 @@ def _traiter_image(calcul: CalculDetection, image: Image, resultats) -> None:
         calcul.reinitialiser()
         resultats.put(ErreurCalcul(
             image.id_image, f"moteur numba défaillant ({erreur!r}) : repli sur NumPy, référence réinitialisée"))
+        # Nouveau Pret : MAIN met à jour le moteur affiché (MoteurRetenu) sans attendre un redémarrage.
+        resultats.put(Pret(moteur=MoteurNumpy.nom, raison_repli=f"moteur numba défaillant en cours de session "
+                                                                f"({_resume(erreur)})"))

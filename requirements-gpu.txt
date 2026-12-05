@@ -1,2 +1,4 @@
 # Dépendance optionnelle : moteur numba sur GPU (CUDA). Installée par setup.bat seulement si nvidia-smi est présent.
-numba-cuda
+# L'extra [cu12] apporte les bibliothèques CUDA 12 de NVIDIA (cudart, nvrtc, nvvm) : sans elles, l'import de
+# numba.cuda échoue sur un poste où la boîte à outils CUDA n'est pas installée. Téléchargement d'environ 700 Mo.
+numba-cuda[cu12]

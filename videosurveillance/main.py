@@ -786,6 +786,13 @@ class Coordinateur(IControle):
             self._inscrire(logging.WARNING, "CALCUL", "erreur",
                            f"type=ErreurCalcul, id_image={message.id_image}, description={message.description}")
             self._publier(Erreur(time.time(), SOURCE_CALCUL, message.description))
+        elif isinstance(message, Pret):
+            # CALCUL a changé de moteur en cours de session (panne de numba, repli sur NumPy) :
+            # la GUI affiche le nouveau moteur sans attendre un redémarrage.
+            s.moteur = message.moteur
+            self._publier(MoteurRetenu(time.time(), message.moteur, message.raison_repli))
+            self._inscrire(logging.WARNING, "CALCUL", "erreur",
+                           f"type=RepliMoteur, moteur={message.moteur}, raison={message.raison_repli or '-'}")
         else:
             self._inscrire(logging.WARNING, "CALCUL", "erreur",
                            f"type=MessageInattendu, message={type(message).__name__}")

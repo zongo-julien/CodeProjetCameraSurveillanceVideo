@@ -24,8 +24,8 @@ from videosurveillance.main import (
     Coordinateur, SuperviseurCalcul, cause_echec, config_calcul, parametres_camera, resumer_rapport,
 )
 from videosurveillance.messages import (
-    AlerteEchouee, AlerteEnvoyee, ConfigCalcul, DetectionSansEnvoi, Erreur, Etat, EtatSurveillance,
-    ImageRecue, Mesure, MoteurRetenu, Pret, RapportEnvoi, ResultatCanal,
+    AlerteEchouee, AlerteEnvoyee, Arret, ConfigCalcul, DetectionSansEnvoi, Erreur, ErreurCalcul, Etat,
+    EtatSurveillance, Image, ImageRecue, Mesure, MoteurRetenu, Pret, RapportEnvoi, ResultatCanal, ResultatMesure,
 )
 
 DELAI_S = 30.0                       # attente maximale d'un événement (démarrage de CALCUL compris)
@@ -103,6 +103,23 @@ def _meurt_apres_pret(taches, resultats, moteur, config):
 
 def _muet(taches, resultats, moteur, config):
     time.sleep(60)                                       # n'envoie jamais Pret
+
+
+def _repli_en_session(taches, resultats, moteur, config):
+    """Comme CALCUL quand le moteur numba tombe en panne sur la première image (A6)."""
+    resultats.put(Pret(moteur="numba"))
+    premiere = True
+    while True:
+        message = taches.get()
+        if isinstance(message, Arret):
+            return
+        if isinstance(message, Image):
+            if premiere:
+                premiere = False
+                resultats.put(ErreurCalcul(message.id_image, "moteur numba défaillant (simulé) : repli sur NumPy"))
+                resultats.put(Pret(moteur="numpy", raison_repli="moteur numba défaillant en cours de session"))
+            else:
+                resultats.put(ResultatMesure(message.id_image, message.horodatage, 0.0, 1.0))
 
 
 # ------------------------------------------------------------------ outils
@@ -329,6 +346,18 @@ def test_trop_de_pannes_arrete_la_surveillance(fabrique):
     assert len(recepteur.de_type(MoteurRetenu)) == 4                 # démarrage + 3 relances
     assert "surveillance arrêtée" in recepteur.de_type(EtatSurveillance)[-1].detail
     assert not calcul_actif()
+
+
+def test_repli_du_moteur_en_session_mis_a_jour_dans_la_gui(fabrique):
+    coordinateur, recepteur, _ = fabrique(superviseur=SuperviseurCalcul(cible=_repli_en_session))
+    coordinateur.demarrer()
+    recepteur.jusqu_a(compte(MoteurRetenu, 2))
+    moteurs = recepteur.de_type(MoteurRetenu)
+    assert [m.moteur for m in moteurs] == ["numba", "numpy"] and "défaillant" in moteurs[1].raison_repli
+    assert [e.source for e in recepteur.de_type(Erreur)] == ["calcul"]
+    n = len(recepteur.de_type(Mesure))
+    recepteur.jusqu_a(compte(Mesure, n + 2))                         # la surveillance continue
+    assert Etat.ARRETEE not in recepteur.etats()
 
 
 def test_arret_pendant_le_demarrage(fabrique):
