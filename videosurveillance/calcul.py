@@ -10,6 +10,7 @@ Responsable : Abdoul Razack Zongo. Référence : document « 3.0 Composantes » 
 from __future__ import annotations
 
 import time
+import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -21,6 +22,10 @@ from videosurveillance.messages import (
 )
 
 HAUTEUR, LARGEUR = 480, 640
+
+# Avertissement de numba-cuda quand une image n'occupe qu'une petite partie de la carte. Il concerne
+# seulement la petite image du test de parité : une image de 640 x 480 occupe 1200 blocs.
+AVERTISSEMENT_PETITE_GRILLE = r"Grid size \d+ will likely result in GPU under-utilization"
 
 
 @dataclass
@@ -292,11 +297,13 @@ def verifier_parite(moteur: MoteurCalcul, forme: tuple[int, int] = (48, 64)) -> 
     etat_reference = EtatDetection(masque_k=masque)
     etat_teste = EtatDetection(masque_k=masque)
     numpy = MoteurNumpy()
-    for image in (fond, objet, fond):
-        attendu = numpy.compter_changements(image, etat_reference)
-        obtenu = moteur.compter_changements(image, etat_teste)
-        if abs(attendu - obtenu) > max(1, attendu // 1000):
-            return f"résultat différent de NumPy ({obtenu} pixels changés au lieu de {attendu})"
+    with warnings.catch_warnings():                      # sinon affiché à chaque Démarrer (labo, 7 déc.)
+        warnings.filterwarnings("ignore", message=AVERTISSEMENT_PETITE_GRILLE)
+        for image in (fond, objet, fond):
+            attendu = numpy.compter_changements(image, etat_reference)
+            obtenu = moteur.compter_changements(image, etat_teste)
+            if abs(attendu - obtenu) > max(1, attendu // 1000):
+                return f"résultat différent de NumPy ({obtenu} pixels changés au lieu de {attendu})"
     return None
 
 

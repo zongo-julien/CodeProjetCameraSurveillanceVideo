@@ -1,4 +1,15 @@
 # Dépendance optionnelle : moteur numba sur GPU (CUDA). Installée par setup.bat seulement si nvidia-smi est présent.
 # L'extra [cu12] apporte les bibliothèques CUDA 12 de NVIDIA (cudart, nvrtc, nvvm) : sans elles, l'import de
 # numba.cuda échoue sur un poste où la boîte à outils CUDA n'est pas installée. Téléchargement d'environ 700 Mo.
-numba-cuda[cu12]
+# Versions figées par pip freeze après l'essai du 7 décembre 2026 au laboratoire (pilote NVIDIA 576.02, CUDA 12.9).
+# Le pilote du poste doit prendre en charge CUDA 12 (version de CUDA affichée par nvidia-smi : 12.0 ou plus).
+numba-cuda[cu12]==0.30.4
+cuda-bindings==12.9.11
+cuda-core==1.3.1
+cuda-pathfinder==1.9.1
+cuda-toolkit==12.9.2.0
+nvidia-cuda-cccl-cu12==12.9.27
+nvidia-cuda-nvcc-cu12==12.9.86
+nvidia-cuda-nvrtc-cu12==12.9.86
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-nvjitlink-cu12==12.9.86

@@ -1,4 +1,6 @@
 """Tests du composant CALCUL (CC8 : au moins la détection de changement entre deux images)."""
+import warnings
+
 import numpy as np
 import pytest
 
@@ -248,3 +250,33 @@ def test_choisir_verifie_le_moteur_numba_sur_une_petite_image(monkeypatch):
     monkeypatch.setattr(calcul_module, "MoteurNumba", _MoteurJuste)
     moteur, raison = calcul_module.choisir_moteur("auto")
     assert isinstance(moteur, _MoteurJuste) and raison is None                 # les trois vérifications passent
+
+
+class _MoteurQuiAvertit(MoteurNumpy):
+    """Émet, comme numba-cuda sur une petite image, l'avertissement d'occupation de la carte."""
+
+    nom = "numba"
+
+    def __init__(self, autre: bool = False):
+        super().__init__()
+        self.autre = autre
+
+    def compter_changements(self, pixels, etat):
+        warnings.warn("Grid size 12 will likely result in GPU under-utilization due to low occupancy.",
+                      RuntimeWarning)
+        if self.autre:
+            warnings.warn("autre avertissement", RuntimeWarning)
+        return super().compter_changements(pixels, etat)
+
+
+def test_verifier_parite_masque_l_avertissement_de_la_petite_image():
+    """Constat du labo (7 déc.) : la petite image du test de parité occupe peu la carte, et numba-cuda
+    le signale à chaque Démarrer. Cet avertissement est masqué ; les autres restent visibles."""
+    with warnings.catch_warnings(record=True) as recus:
+        warnings.simplefilter("always")
+        assert calcul_module.verifier_parite(_MoteurQuiAvertit()) is None
+    assert recus == []
+    with warnings.catch_warnings(record=True) as recus:
+        warnings.simplefilter("always")
+        assert calcul_module.verifier_parite(_MoteurQuiAvertit(autre=True)) is None
+    assert {str(r.message) for r in recus} == {"autre avertissement"}
