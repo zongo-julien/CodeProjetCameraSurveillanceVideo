@@ -122,6 +122,19 @@ def _absent(valeur: Any) -> bool:
     return valeur is None or (isinstance(valeur, str) and not valeur.strip())
 
 
+def _secret_absent(valeur: Any) -> bool:
+    """Vide, ou encore un espace réservé <...> de secrets.exemple.json (copié par setup.bat).
+
+    Même règle que api.etat_champ : une valeur entre chevrons n'est jamais un vrai secret.
+    """
+    if _absent(valeur):
+        return True
+    if not isinstance(valeur, str):
+        return False
+    v = valeur.strip()
+    return v.startswith("<") or v.endswith(">")
+
+
 def _rectangle(valeur: Any) -> Optional[tuple[int, int, int, int]]:
     """(x, y, largeur, hauteur) si ce sont quatre entiers ; sinon None."""
     if not isinstance(valeur, (list, tuple)) or len(valeur) != 4:
@@ -202,7 +215,7 @@ class GestionnaireConfig:
         parametres = {cle: config[cle] for cle in VALEURS_DEFAUT}
         destinataires = {canal: [str(d) for d in secrets.get(cle) or []]
                          for cle, canal in CHAMPS_DESTINATAIRES.items()}
-        secrets_definis = {cle: not _absent(secrets.get(cle)) for cle in CHAMPS_SECRETS}
+        secrets_definis = {cle: not _secret_absent(secrets.get(cle)) for cle in CHAMPS_SECRETS}
         return ConfigAffichable(parametres=parametres, destinataires=destinataires,
                                 secrets_definis=secrets_definis)
 
@@ -242,11 +255,11 @@ class GestionnaireConfig:
                 err(cle, "Il faut du texte.")
 
         def secret(cle: str) -> str:
-            saisi = valeurs.get(cle)
-            if isinstance(saisi, str) and saisi.strip():
-                return saisi.strip()
-            enregistre = secrets.get(cle)
-            return enregistre.strip() if isinstance(enregistre, str) else ""
+            """Valeur saisie, sinon enregistrée ; "" si vide ou encore un espace réservé <...>."""
+            for valeur in (valeurs.get(cle), secrets.get(cle)):
+                if isinstance(valeur, str) and not _secret_absent(valeur):
+                    return valeur.strip()
+            return ""
 
         self._valider_camera(v, err, en_erreur, secret)
         self._valider_zone(v, err, en_erreur)
