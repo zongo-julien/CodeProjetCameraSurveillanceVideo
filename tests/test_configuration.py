@@ -1,6 +1,7 @@
 """Tests de GestionnaireConfig : validation, enregistrement et vue affichable (ENF-S1, ENF-S4)."""
 import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +10,7 @@ from videosurveillance.configuration import (CHAMPS_SECRETS, VALEURS_DEFAUT, Con
 from videosurveillance.messages import ConfigAffichable
 
 URL = "http://192.168.0.10/image.jpg"
+EXEMPLE_SECRETS = Path(__file__).resolve().parent.parent / "secrets.exemple.json"
 
 
 @pytest.fixture
@@ -196,6 +198,42 @@ def test_format_des_destinataires(gestionnaire):
 def test_format_des_expediteurs(gestionnaire):
     erreurs = gestionnaire.valider(valides(twilio_numero_expediteur="514-555-0100", courriel_expediteur="moi"))
     assert champs(erreurs) == {"twilio_numero_expediteur", "courriel_expediteur"}
+
+
+# --- valider : secrets.json copié de l'exemple par setup.bat (espaces réservés <...>) ----------
+
+
+@pytest.fixture
+def secrets_de_l_exemple(gestionnaire):
+    """secrets.json tel que setup.bat le crée : une copie de secrets.exemple.json."""
+    gestionnaire.fichier_secrets.write_text(EXEMPLE_SECRETS.read_text(encoding="utf-8"), encoding="utf-8")
+    return gestionnaire
+
+
+def test_exemple_accepte_en_mode_factice(secrets_de_l_exemple):
+    """Après setup.bat, Démarrer doit fonctionner en mode factice sans toucher secrets.json."""
+    v = valides(mode_alerte="factice", canaux=["sms", "courriel"])
+    del v["destinataires_sms"], v["destinataires_courriel"]
+    assert secrets_de_l_exemple.valider(v) == []
+
+
+def test_espace_reserve_compte_comme_absent_en_mode_twilio(secrets_de_l_exemple):
+    erreurs = secrets_de_l_exemple.valider(valides(mode_alerte="twilio", canaux=["sms", "courriel"],
+                                                   destinataires_sms=["+15145550123"],
+                                                   destinataires_courriel=["garde@exemple.ca"]))
+    attendus = {"twilio_identifiant_compte", "twilio_cle_sid", "twilio_cle_secret",
+                "twilio_numero_expediteur", "sendgrid_cle_api", "courriel_expediteur"}
+    assert champs(erreurs) == attendus
+    assert all("Obligatoire" in e.message for e in erreurs)    # pas « Format international »
+
+
+def test_espace_reserve_camera_compte_comme_absent(secrets_de_l_exemple):
+    erreurs = secrets_de_l_exemple.valider(valides(camera_authentification="basic"))
+    assert champs(erreurs) == {"camera_utilisateur", "camera_mot_de_passe"}
+
+
+def test_vue_affichable_espace_reserve_non_defini(secrets_de_l_exemple):
+    assert not any(secrets_de_l_exemple.vue_affichable().secrets_definis.values())
 
 
 # --- enregistrer ------------------------------------------------------------------------------
